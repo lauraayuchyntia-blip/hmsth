@@ -1,0 +1,33 @@
+# Top 30 ver=1 decompressor candidates in SLUS_202.51 (heuristic ranking)
+# Open these addresses in Ghidra Decompiler to verify param[0]==1, param[1]=dec_size, param[2]=comp_size.
+
+ 1. 0x00136340..0x00136810  score=140  size=0x4d0  lbu=33 sb=14 sh=48 andi=24 subu=10 jal=0 lui=0 lw048=0
+ 2. 0x001c72b0..0x001c74ac  score=132  size=0x1fc  lbu=12 sb=13 sh=11 andi=12 subu=0 jal=0 lui=0 lw048=7
+ 3. 0x001640c0..0x00164678  score=122  size=0x5b8  lbu=43 sb=23 sh=67 andi=74 subu=0 jal=0 lui=0 lw048=0
+ 4. 0x001c3390..0x001c3714  score=122  size=0x384  lbu=31 sb=13 sh=29 andi=47 subu=0 jal=0 lui=0 lw048=0
+ 5. 0x00151510..0x001519e8  score=115  size=0x4d8  lbu=19 sb=36 sh=65 andi=37 subu=0 jal=1 lui=0 lw048=0
+ 6. 0x001cc050..0x001cc300  score=115  size=0x2b0  lbu=13 sb=6 sh=26 andi=15 subu=1 jal=0 lui=3 lw048=14
+ 7. 0x001cc310..0x001cc540  score=115  size=0x230  lbu=10 sb=14 sh=22 andi=19 subu=0 jal=1 lui=0 lw048=0
+ 8. 0x00154e10..0x00155084  score=114  size=0x274  lbu=24 sb=16 sh=8 andi=50 subu=0 jal=0 lui=0 lw048=0
+ 9. 0x0015c3d0..0x0015c544  score=112  size=0x174  lbu=10 sb=6 sh=16 andi=10 subu=8 jal=0 lui=8 lw048=0
+10. 0x00158270..0x00158638  score=109  size=0x3c8  lbu=20 sb=6 sh=49 andi=31 subu=15 jal=1 lui=16 lw048=2
+11. 0x001d7130..0x001d746c  score=109  size=0x33c  lbu=8 sb=13 sh=22 andi=20 subu=2 jal=2 lui=2 lw048=0
+12. 0x001566e0..0x0015689c  score=108  size=0x1bc  lbu=15 sb=5 sh=21 andi=18 subu=10 jal=0 lui=10 lw048=0
+13. 0x0016c7b0..0x0016cc88  score=107  size=0x4d8  lbu=30 sb=8 sh=59 andi=43 subu=1 jal=0 lui=10 lw048=1
+14. 0x001ce220..0x001ce6b4  score=107  size=0x494  lbu=15 sb=6 sh=34 andi=30 subu=0 jal=1 lui=0 lw048=0
+15. 0x001dc7d0..0x001dcb70  score=107  size=0x3a0  lbu=2 sb=9 sh=17 andi=9 subu=2 jal=3 lui=0 lw048=0
+16. 0x00221520..0x0022170c  score=107  size=0x1ec  lbu=12 sb=6 sh=14 andi=12 subu=0 jal=2 lui=0 lw048=0
+17. 0x001c3010..0x001c31e4  score=105  size=0x1d4  lbu=9 sb=12 sh=16 andi=13 subu=0 jal=0 lui=17 lw048=3
+18. 0x001556f0..0x0015594c  score=104  size=0x25c  lbu=20 sb=4 sh=30 andi=23 subu=12 jal=0 lui=12 lw048=0
+19. 0x001870a0..0x00187370  score=104  size=0x2d0  lbu=12 sb=6 sh=11 andi=12 subu=0 jal=0 lui=18 lw048=6
+20. 0x001c1a90..0x001c1f00  score=104  size=0x470  lbu=22 sb=49 sh=38 andi=37 subu=0 jal=0 lui=21 lw048=1
+21. 0x00180920..0x00180ac8  score=103  size=0x1a8  lbu=22 sb=11 sh=14 andi=17 subu=0 jal=2 lui=2 lw048=0
+22. 0x00184c30..0x00184e6c  score=103  size=0x23c  lbu=24 sb=8 sh=25 andi=24 subu=0 jal=2 lui=2 lw048=0
+23. 0x00183e70..0x00184038  score=102  size=0x1c8  lbu=16 sb=9 sh=18 andi=16 subu=0 jal=0 lui=8 lw048=0
+24. 0x001dcb80..0x001dcf20  score=101  size=0x3a0  lbu=7 sb=10 sh=24 andi=39 subu=2 jal=5 lui=0 lw048=0
+25. 0x00122974..0x00122b54  score= 99  size=0x1e0  lbu=3 sb=9 sh=28 andi=6 subu=3 jal=1 lui=0 lw048=0
+26. 0x0014c760..0x0014cba8  score= 99  size=0x448  lbu=22 sb=6 sh=62 andi=33 subu=1 jal=0 lui=5 lw048=0
+27. 0x001569c0..0x00156c50  score= 99  size=0x290  lbu=17 sb=4 sh=33 andi=19 subu=14 jal=2 lui=14 lw048=1
+28. 0x001e3850..0x001e3968  score= 99  size=0x118  lbu=15 sb=6 sh=10 andi=6 subu=0 jal=2 lui=0 lw048=0
+29. 0x00152f40..0x001532d4  score= 98  size=0x394  lbu=24 sb=9 sh=44 andi=26 subu=18 jal=4 lui=20 lw048=1
+30. 0x001c7510..0x001c7680  score= 97  size=0x170  lbu=12 sb=10 sh=15 andi=14 subu=0 jal=1 lui=7 lw048=1
