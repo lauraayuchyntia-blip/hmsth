@@ -150,8 +150,8 @@ jobs:
             -import SLUS_202.51 \
             -processor "MIPS:LE:32:default" \
             -scriptPath ghidra_scripts \
-            -postScript FindVer1AndExportPS2Recomp.py out_ghidra \
-            -deleteProject 2>&1 | tee out_ghidra/ghidra.log
+            -postScript FindVer1AndExportPS2Recomp.java out_ghidra \
+          -deleteProject 2>&1 | tee out_ghidra/ghidra.log
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
