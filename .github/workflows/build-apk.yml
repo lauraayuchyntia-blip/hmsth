@@ -1,0 +1,96 @@
+name: Build HMSTH PS2Recomp Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Allocate 8 GB swap (prevent OOM on large C++ unity builds)
+        run: |
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
+      - name: Install build tools (Ninja + LLD + CMake)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build lld cmake python3
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Detect pre-installed sdkmanager & install NDK r26 LTS
+        shell: bash
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under $ANDROID_HOME/cmdline-tools"
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
+
+      - name: Clone upstream ran-j/PS2Recomp
+        run: |
+          if [ ! -d "upstream/PS2Recomp" ]; then
+            mkdir -p upstream
+            git clone --depth 1 https://github.com/ran-j/PS2Recomp.git upstream/PS2Recomp
+          fi
+          git -C upstream/PS2Recomp rev-parse HEAD
+
+      - name: Stage translated C++ sources (non-destructive cp -n)
+        shell: bash
+        run: |
+          if [ -d "recomp/translated" ] && [ -n "$(ls -A recomp/translated/*.cpp 2>/dev/null)" ]; then
+            mkdir -p upstream/PS2Recomp/ps2xRuntime/src/runner
+            cp -n recomp/translated/*.cpp upstream/PS2Recomp/ps2xRuntime/src/runner/
+            cp -n recomp/translated/*.h* upstream/PS2Recomp/ps2xRuntime/src/runner/ 2>/dev/null || true
+            echo "Staged translated sources into PS2Recomp runner."
+          else
+            echo "::warning::No translated *.cpp found in recomp/translated/. Export SLUS_202.51 functions via Ghidra first."
+          fi
+
+      - name: Compile standalone MODE2/2352 reader sanity test (arm64-v8a / host)
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Isrc src/cd_mode2_reader.cpp -DHMSTH_READER_SELF_TEST -o /tmp/cd_reader_test
+          /tmp/cd_reader_test
+
+      - name: Build PS2Recomp Android arm64-v8a native libs (Ninja + LLD, GLES3)
+        if: ${{ hashFiles('recomp/translated/*.cpp') != '' }}
+        shell: bash
+        run: |
+          cmake -S upstream/PS2Recomp -B build-arm64 \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld" \
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
+            -DPS2X_PREFER_GLES3=ON
+          cmake --build build-arm64 --parallel $(nproc)
+
+      - name: Upload built native artifacts (if generated)
+        if: ${{ hashFiles('recomp/translated/*.cpp') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hmsth-ps2recomp-arm64-libs
+          path: build-arm64/**/*.so
+          if-no-files-found: error

@@ -1,0 +1,53 @@
+# PS2Recomp target configuration for Harvest Moon: Save the Homeland (USA)
+# Disc serial: SLUS-20251 (SLUS_202.51, VER=1.30, VMODE=NTSC)
+# Compiler observed in .comment: MW MIPS C Compiler (2.3.1.01) PlayStation2
+# SHA-256: 8b5b7ff210fae61c891329d38157a701df8940d53aa776fb1ae27201f285923a
+# Ghidra verified functions: 2,222 (slus_20251_ghidra_functions.csv)
+
+[general]
+input = "SLUS_202.51"
+output = "recomp/translated"
+single_file_output = false
+low_memory_mode = true
+
+# ELF metadata (verified directly from SLUS_202.51)
+# entry = 0x00100008
+# vaddr = 0x00100000
+# filesz = 0x00167600
+# memsz  = 0x0075f480
+# ghidra_verified_functions = 2222
+
+# Verified non-SDK game routines (directly from Ghidra decompile):
+# - 0x00136340 : lzo1x_decompress (outer ver=1 .HDA archive codec)
+# - 0x001cc310 : font_text_renderer (checks 0x10 space, UV 62,30)
+[verified_routines]
+lzo1x_decompress = "0x00136340"
+font_text_renderer = "0x001cc310"
+
+# Verified Bahasa Indonesia MSG/ patches (171 messages, MODE2/2352 Form-1 EDC valid)
+[patches_id]
+msg_evmsg = { lba = 303, orig_size = 1904, patched_size = 1904, file = "patches/MSG_EVMSG_id.HDA" }
+msg_hs_msg = { lba = 304, orig_size = 7808, patched_size = 7072, file = "patches/MSG_HS_MSG_id.HDA" }
+msg_job_msg = { lba = 308, orig_size = 2848, patched_size = 2704, file = "patches/MSG_JOB_MSG_id.HDA" }
+
+# Populate SDK stubs from slus_20251_ghidra_functions.csv:
+stubs = [
+  # "sceCdRead@0x...",
+  # "sceCdStRead@0x...",
+  # "sceGsPutDrawEnv@0x...",
+  # "sceGsSyncPath@0x...",
+  # "scePadRead@0x...",
+  # "SifLoadModule@0x..."
+]
+
+# IOP modules loaded by this game (for explicit HLE/TODO tracking):
+# - cdrom:\IOP\IOPRP22.IMG;1
+# - cdrom:\IOP\SIO2MAN.IRX;1
+# - cdrom:\IOP\PADMAN.IRX;1
+# - cdrom:\IOP\MCMAN.IRX;1
+# - cdrom:\IOP\MCSERV.IRX;1
+# - cdrom:\IOP\LIBSD.IRX;1
+# - cdrom:\IOP\MODHSYN.IRX;1
+# - cdrom:\IOP\MODMIDI.IRX;1
+# - cdrom:\IOP\SDRDRV.IRX;1
+# - cdrom:\IOP\SOUNDDRV.IRX;1
