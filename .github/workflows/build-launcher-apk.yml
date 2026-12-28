@@ -20,13 +20,16 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK 34
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android platform-tools & SDK 34
+      - name: Install Android platform-tools & SDK 34 (tanpa tools lama)
+        shell: bash
         run: |
-          yes | sdkmanager --licenses > /dev/null
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager tidak ditemukan di $ANDROID_HOME/cmdline-tools"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Set up Gradle 8.5
         uses: gradle/actions/setup-gradle@v3
