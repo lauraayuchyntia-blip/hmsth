@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.util.AttributeSet
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -11,9 +12,8 @@ import kotlin.math.hypot
 
 /**
  * DualShock 2 virtual touch controller + physical gamepad bridge for Android 10.
- * Uses the exact same 1:1 scaling formula as dualshock2_overlay.hpp:
- *   sc = globalScale * (viewHeight / 240f)
- * No Accessibility Service needed — works cleanly on XOS 6.0.
+ * Terhubung ke LauncherConfig v5 (skala, transparansi, haptic, auto-hide L1/R1/L2/R2,
+ * deadzone analog, dan mirror layout untuk pengguna kidal).
  */
 class ControllerOverlayView @JvmOverloads constructor(
     context: Context,
@@ -41,7 +41,13 @@ class ControllerOverlayView @JvmOverloads constructor(
 
     var globalScale: Float = 1.0f
     var editMode: Boolean = false
+    var hapticEnabled: Boolean = true
+    var hideShoulders: Boolean = false
+    var deadzonePercent: Int = 12
+    var mirrorLayout: Boolean = false
     var onPadChanged: ((buttons: Int, lx: Int, ly: Int) -> Unit)? = null
+
+    private val shoulderIds = setOf("L1", "L2", "R1", "R2")
 
     private val buttons = mutableListOf(
         PadButton("L2", "L2", 1 shl 8, 0.08f, 0.14f, 20f, 0x661C1F26.toInt(), 0xCC9EA7B3.toInt()),
@@ -69,17 +75,24 @@ class ControllerOverlayView @JvmOverloads constructor(
 
     private fun overlayScale(): Float = globalScale * (height.coerceAtLeast(1) / 240f)
 
+    private fun effX(normX: Float): Float = (if (mirrorLayout) 1f - normX else normX) * width
+
     private var stickCenterX = 0.14f
     private var stickCenterY = 0.78f
     private var stickPointerId = -1
     private var dragButton: PadButton? = null
+
+    private fun applyDeadzone(raw: Float): Float {
+        val dz = (deadzonePercent.coerceIn(5, 30)) / 100f
+        return if (kotlin.math.abs(raw) < dz) 0f else raw
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val sc = overlayScale()
 
         // Virtual Left Analog Stick
-        val sx = stickCenterX * width
+        val sx = effX(stickCenterX)
         val sy = stickCenterY * height
         val sRad = 26f * sc
         fillPaint.color = 0x441C1F26.toInt()
@@ -89,17 +102,18 @@ class ControllerOverlayView @JvmOverloads constructor(
 
         val kx = sx + ((stickLX - 128) / 128f) * (sRad * 0.55f)
         val ky = sy + ((stickLY - 128) / 128f) * (sRad * 0.55f)
-        fillPaint.color = 0xAA64B5F6.toInt()
+        fillPaint.color = 0xAAE5A93C.toInt()
         canvas.drawCircle(kx, ky, sRad * 0.42f, fillPaint)
 
         // Buttons
         textPaint.textSize = 9.5f * sc
         for (btn in buttons) {
-            val cx = btn.normX * width
+            if (hideShoulders && btn.id in shoulderIds) continue
+            val cx = effX(btn.normX)
             val cy = btn.normY * height
             val r = btn.baseSize * sc
             val isPressed = (buttonsActiveLow and btn.bit) == 0
-            fillPaint.color = if (isPressed) 0xBB3B82F6.toInt() else btn.fillArgb
+            fillPaint.color = if (isPressed) 0xBB5CB882.toInt() else btn.fillArgb
             strokePaint.color = btn.strokeArgb
             canvas.drawCircle(cx, cy, r, fillPaint)
             canvas.drawCircle(cx, cy, r, strokePaint)
@@ -113,12 +127,13 @@ class ControllerOverlayView @JvmOverloads constructor(
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     dragButton = buttons.firstOrNull {
-                        hypot(event.x - it.normX * width, event.y - it.normY * height) <= it.baseSize * sc * 1.25f
+                        hypot(event.x - effX(it.normX), event.y - it.normY * height) <= it.baseSize * sc * 1.25f
                     }
                 }
                 MotionEvent.ACTION_MOVE -> {
                     dragButton?.let {
-                        it.normX = (event.x / width).coerceIn(0.04f, 0.96f)
+                        val nx = (event.x / width).coerceIn(0.04f, 0.96f)
+                        it.normX = if (mirrorLayout) 1f - nx else nx
                         it.normY = (event.y / height).coerceIn(0.06f, 0.94f)
                         invalidate()
                     }
@@ -128,8 +143,9 @@ class ControllerOverlayView @JvmOverloads constructor(
             return true
         }
 
+        val prevMask = buttonsActiveLow
         var nextMask = 0xFFFF
-        val sx = stickCenterX * width
+        val sx = effX(stickCenterX)
         val sy = stickCenterY * height
         val sRad = 26f * sc
         var activeStick = false
@@ -146,15 +162,16 @@ class ControllerOverlayView @JvmOverloads constructor(
             if (id == stickPointerId || (stickPointerId == -1 && distStick <= sRad * 1.35f)) {
                 stickPointerId = id
                 activeStick = true
-                val nx = ((px - sx) / sRad).coerceIn(-1f, 1f)
-                val ny = ((py - sy) / sRad).coerceIn(-1f, 1f)
+                val nx = applyDeadzone(((px - sx) / sRad).coerceIn(-1f, 1f))
+                val ny = applyDeadzone(((py - sy) / sRad).coerceIn(-1f, 1f))
                 stickLX = (128 + nx * 127f).toInt().coerceIn(0, 255)
                 stickLY = (128 + ny * 127f).toInt().coerceIn(0, 255)
                 continue
             }
 
             for (btn in buttons) {
-                if (hypot(px - btn.normX * width, py - btn.normY * height) <= btn.baseSize * sc * 1.25f) {
+                if (hideShoulders && btn.id in shoulderIds) continue
+                if (hypot(px - effX(btn.normX), py - btn.normY * height) <= btn.baseSize * sc * 1.25f) {
                     nextMask = nextMask and btn.bit.inv()
                 }
             }
@@ -164,6 +181,10 @@ class ControllerOverlayView @JvmOverloads constructor(
             stickPointerId = -1
             stickLX = 0x80
             stickLY = 0x80
+        }
+
+        if (hapticEnabled && nextMask != prevMask && (nextMask.inv() and prevMask) != 0) {
+            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         }
 
         buttonsActiveLow = nextMask
@@ -203,8 +224,8 @@ class ControllerOverlayView @JvmOverloads constructor(
     }
 
     fun handlePhysicalMotion(event: MotionEvent): Boolean {
-        val x = event.getAxisValue(MotionEvent.AXIS_X)
-        val y = event.getAxisValue(MotionEvent.AXIS_Y)
+        val x = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_X))
+        val y = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_Y))
         stickLX = (128 + x * 127f).toInt().coerceIn(0, 255)
         stickLY = (128 + y * 127f).toInt().coerceIn(0, 255)
         onPadChanged?.invoke(buttonsActiveLow, stickLX, stickLY)
