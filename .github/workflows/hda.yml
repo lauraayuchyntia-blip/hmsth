@@ -4,26 +4,27 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Pilih aksi (list / decompress / repack)"
+        description: "Pilih aksi (list / decompress / decompress-all / repack)"
         required: true
-        default: "list"
+        default: "decompress-all"
         type: choice
         options:
           - list
           - decompress
+          - decompress-all
           - repack
       hda_file:
-        description: "Path file .HDA di repo (contoh: MSG_HS_MSG.HDA)"
-        required: true
+        description: "Path file .HDA di repo (abaikan jika decompress-all)"
+        required: false
         default: "MSG_HS_MSG.HDA"
       offset:
         description: "Offset blok hex untuk decompress/repack (contoh: 0x70)"
         required: false
         default: "0x70"
       raw_bin:
-        description: "Path file .bin untuk repack (contoh: hs_msg_70.bin)"
+        description: "Path file .bin untuk repack (contoh: MSG_HS_MSG_0x00070.bin)"
         required: false
-        default: "hs_msg_70.bin"
+        default: "MSG_HS_MSG_0x00070.bin"
 
 jobs:
   run-hda-tool:
@@ -51,24 +52,35 @@ jobs:
           OFF="${{ inputs.offset }}"
           RAW="${{ inputs.raw_bin }}"
 
-          if [ ! -f "$HDA" ]; then
-            echo "Error: File $HDA belum di-upload ke repo."
-            exit 1
-          fi
-
-          if [ "$MODE" = "list" ]; then
-            python3 hmsth_hda_repack.py list "$HDA" | tee out_hda/block_list.txt
-          elif [ "$MODE" = "decompress" ]; then
-            BASE=$(basename "$HDA" .HDA)
-            python3 hmsth_hda_repack.py decompress "$HDA" "out_hda/${BASE}_${OFF}.bin" --offset "$OFF"
-          elif [ "$MODE" = "repack" ]; then
-            if [ ! -f "$RAW" ]; then
-              echo "Error: File $RAW belum di-upload ke repo."
+          if [ "$MODE" = "decompress-all" ]; then
+            for f in *.HDA; do
+              [ -f "$f" ] || continue
+              BASE=$(basename "$f" .HDA)
+              python3 hmsth_hda_repack.py list "$f" | tee "out_hda/${BASE}_list.txt"
+              for BLK_OFF in $(grep -oE '@0x[0-9a-fA-F]+' "out_hda/${BASE}_list.txt" | tr -d '@'); do
+                python3 hmsth_hda_repack.py decompress "$f" "out_hda/${BASE}_${BLK_OFF}.bin" --offset "$BLK_OFF"
+              done
+            done
+          else
+            if [ ! -f "$HDA" ]; then
+              echo "Error: File $HDA belum di-upload ke repo."
               exit 1
             fi
-            BASE=$(basename "$HDA" .HDA)
-            python3 hmsth_hda_repack.py repack "$HDA" "$RAW" "out_hda/${BASE}_id.HDA" --offset "$OFF"
-            python3 hmsth_hda_repack.py list "out_hda/${BASE}_id.HDA" | tee out_hda/repack_check.txt
+
+            if [ "$MODE" = "list" ]; then
+              python3 hmsth_hda_repack.py list "$HDA" | tee out_hda/block_list.txt
+            elif [ "$MODE" = "decompress" ]; then
+              BASE=$(basename "$HDA" .HDA)
+              python3 hmsth_hda_repack.py decompress "$HDA" "out_hda/${BASE}_${OFF}.bin" --offset "$OFF"
+            elif [ "$MODE" = "repack" ]; then
+              if [ ! -f "$RAW" ]; then
+                echo "Error: File $RAW belum di-upload ke repo."
+                exit 1
+              fi
+              BASE=$(basename "$HDA" .HDA)
+              python3 hmsth_hda_repack.py repack "$HDA" "$RAW" "out_hda/${BASE}_id.HDA" --offset "$OFF"
+              python3 hmsth_hda_repack.py list "out_hda/${BASE}_id.HDA" | tee out_hda/repack_check.txt
+            fi
           fi
 
       - name: Upload result artifact
