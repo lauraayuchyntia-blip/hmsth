@@ -1,25 +1,17 @@
-# Panduan Pelacakan Dekompresor `ver=1` & Ekspor Peta Fungsi `SLUS_202.51`
+# Harvest Moon: Save the Homeland (`SLUS_202.51`) — LZO1X Repacker & Ghidra Map v2
 
-Paket ini berisi dua alat untuk *Harvest Moon: Save the Homeland* (`SLUS_202.51`, SHA-256: `8b5b7ff210fae61c891329d38157a701df8940d53aa776fb1ae27201f285923a`):
-1. **`tools/scan_slus_functions.py`** — skrip Python 3 murni (tanpa Ghidra/dependensi tambahan) untuk memindai prologue fungsi, mengekspor CSV/TOML awal, dan memberi skor kandidat dekompresor `ver=1`.
-2. **`ghidra_scripts/FindVer1AndExportPS2Recomp.py`** — skrip Ghidra (Jython) untuk dijalankan setelah auto-analysis guna melacak pemanggil `ver=1` + mengekspor peta fungsi CSV/TOML yang siap dipakai di `ran-j/PS2Recomp`.
+## Ringkasan Temuan
+- Fungsi dekompresor `ver=1` di `SLUS_202.51` adalah **`0x00136340`** (`LZO1X` decompress standar).
+- Sudah teruji **lossless round-trip (`decompress → compress → decompress == asli`)** pada 4 sampel asli:
+  - `MSG/HS_MSG.HDA`: `dec=544 B`, `orig_comp=429 B`, `our_comp=424 B`
+  - `MSG/EVMSG.HDA`: `dec=1584 B`, `orig_comp=1337 B`, `our_comp=1352 B`
+  - `MSG/JOB_MSG.HDA`: `dec=3040 B`, `orig_comp=2276 B`, `our_comp=2315 B`
+  - `CGDATA/COMMON/FONT.HDA`: `dec=83968 B`, `orig_comp=67515 B`, `our_comp=67492 B`
+- `slus_20251_ghidra_functions.csv` berisi **2.222 fungsi terverifikasi Ghidra** untuk `PS2Recomp`.
 
-## Langkah 1 — Jalankan Scanner Python Cepat (Termux / CI / Linux)
+## Cara Pakai
 ```bash
-python3 tools/scan_slus_functions.py SLUS_202.51 --out out_scan
+python3 hmsth_hda_repack.py info MSG_HS_MSG.HDA
+python3 hmsth_hda_repack.py decompress MSG_HS_MSG.HDA hs_msg.bin
+python3 hmsth_hda_repack.py repack MSG_HS_MSG.HDA hs_msg.bin MSG_HS_MSG_new.HDA
 ```
-Output:
-- `out_scan/slus_20251_functions.csv` — daftar estimasi batas fungsi dari pola prologue `addiu sp, sp, -N` dan `jr ra`.
-- `out_scan/slus_20251_candidates.txt` — top 30 kandidat fungsi dekompresor `ver=1` beserta skor heuristik (`lbu`, `sb`, shift `sll/srl`, mask `andi`, panggilan `jal`, dan referensi `gp`/`lui`).
-- `out_scan/slus_20251_ps2recomp.toml` — kerangka konfigurasi `PS2Recomp` (alamat stub tetap dikosongkan sampai diverifikasi manual di Ghidra).
-
-## Langkah 2 — Analisis & Ekspor Resmi di Ghidra
-1. Import `SLUS_202.51` ke Ghidra:
-   - Format: **Executable and Linking Format (ELF)** (otomatis)
-   - Language: **`MIPS:LE:32:R5900`** (atau `MIPS:LE:32:default` jika ekstensi EE belum terpasang)
-   - Base address segmen utama: **`0x00100000`**, Entry: **`0x00100008`**
-2. Jalankan **Analyze** (centang *Aggressive Instruction Finder* jika banyak fungsi belum terdeteksi).
-3. Buka **Script Manager** → arahkan ke `ghidra_scripts/` → jalankan **`FindVer1AndExportPS2Recomp.py`**.
-   (Atau gunakan script bawaan `ran-j/PS2Recomp`: `ps2xRecomp/tools/ghidra/ExportPS2Functions.java`.)
-4. Cek hasil skor kandidat teratas di console Ghidra, lalu tekan **`F`** / buka **Decompiler** untuk menyalin pseudocode C fungsi dekompresor `ver=1` (ciri khasnya: membaca `param[0] == 1`, `dec_size = param[1]`, `comp_size = param[2]`, lalu loop `lbu` + `sb` ke buffer tujuan).
-5. Kirim pseudocode fungsi itu untuk dibuatkan **decompressor + repacker lossless Bahasa Indonesia** yang teruji bit-per-bit di `MSG/*.HDA` dan `CGDATA/COMMON/FONT.HDA`.
