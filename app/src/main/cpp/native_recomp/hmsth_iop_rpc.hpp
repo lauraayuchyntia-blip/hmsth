@@ -38,10 +38,17 @@ struct IopRpcBridge {
     uint32_t bound_servers = 0;
     uint64_t rpc_calls = 0;
     uint64_t cd_sectors_read = 0;
+    uint64_t mc_bytes_rw = 0;
 
-    // Optional mounted MODE2/2352 BIN image bytes (or slice)
+    // Optional mounted MODE2/2352 BIN image bytes (host tests)
     const uint8_t* bin_data = nullptr;
     size_t bin_size = 0;
+
+    // Live OS-backed callbacks (Android pread/pwrite on SAF FileDescriptors)
+    void* io_ctx = nullptr;
+    bool (*read_sector_cb)(void* ctx, uint32_t lba, uint8_t* dst2048) = nullptr;
+    bool (*mc_read_cb)(void* ctx, int slot, uint64_t offset, uint8_t* dst, size_t len) = nullptr;
+    bool (*mc_write_cb)(void* ctx, int slot, uint64_t offset, const uint8_t* src, size_t len) = nullptr;
 
     inline int32_t bind_rpc(uint32_t sid) {
         switch (sid) {
@@ -51,19 +58,51 @@ struct IopRpcBridge {
             case kSidCdvdRead:
             case kSidCdvdScmd:
                 bound_servers++;
-                return 0; // OK
+                return 0;
             default:
-                return 0; // Allow unknown non-critical RPC binds cleanly
+                return 0;
         }
     }
 
     inline bool read_cd_sector(uint32_t lba, uint8_t* dst2048) {
-        if (!bin_data || !dst2048) return false;
+        if (!dst2048) return false;
+        if (read_sector_cb) {
+            if (read_sector_cb(io_ctx, lba, dst2048)) {
+                cd_sectors_read++;
+                return true;
+            }
+            return false;
+        }
+        if (!bin_data) return false;
         size_t off = size_t(lba) * kMode2SectorSize + kMode2Form1DataOffset;
         if (off + kMode2Form1DataSize > bin_size) return false;
         std::memcpy(dst2048, bin_data + off, kMode2Form1DataSize);
         cd_sectors_read++;
         return true;
+    }
+
+    inline bool read_cd_sectors(uint32_t start_lba, uint32_t count, uint8_t* dst) {
+        if (!dst) return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!read_cd_sector(start_lba + i, dst + size_t(i) * kMode2Form1DataSize)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    inline bool read_mc(int slot, uint64_t offset, uint8_t* dst, size_t len) {
+        if (!mc_read_cb || !dst || slot < 0 || slot > 1) return false;
+        bool ok = mc_read_cb(io_ctx, slot, offset, dst, len);
+        if (ok) mc_bytes_rw += len;
+        return ok;
+    }
+
+    inline bool write_mc(int slot, uint64_t offset, const uint8_t* src, size_t len) {
+        if (!mc_write_cb || !src || slot < 0 || slot > 1) return false;
+        bool ok = mc_write_cb(io_ctx, slot, offset, src, len);
+        if (ok) mc_bytes_rw += len;
+        return ok;
     }
 
     inline int32_t call_rpc(uint32_t sid, uint32_t func, uint8_t* recv_buf, size_t recv_size) {
@@ -84,6 +123,9 @@ struct IopRpcBridge {
                 std::memcpy(recv_buf, &ok, 4);
             }
             return 0;
+        }
+        if (sid == kSidCdvdRead && recv_buf && recv_size >= kMode2Form1DataSize) {
+            return read_cd_sector(func, recv_buf) ? 0 : -1;
         }
         return 0;
     }

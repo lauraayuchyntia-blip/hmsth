@@ -5,15 +5,42 @@
 #include "hmsth_vif.hpp"
 #include "hmsth_vu1_runner.hpp"
 #include "hmsth_elf_loader.hpp"
+#include "hmsth_overlay_loader.hpp"
 #include "gen/hmsth_recomp_funcs.hpp"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 #if defined(__ANDROID__)
 #include <jni.h>
+#include <unistd.h>
+#include <android/log.h>
+#define HMSTH_LOG(...) __android_log_print(ANDROID_LOG_INFO, "HMSTH_NATIVE", __VA_ARGS__)
+#else
+#include <unistd.h>
+#define HMSTH_LOG(...) std::fprintf(stderr, __VA_ARGS__)
 #endif
 
 namespace hmsth {
+
+struct RuntimeSettings {
+    float internal_scale = 1.0f;
+    uint32_t target_fps = 60;
+    uint32_t frame_skip = 0;
+    uint32_t turbo_percent = 100;
+    bool bilinear = true;
+    bool widescreen = false;
+    bool patch_id_msg = true;
+    bool audio_muted = false;
+    int32_t audio_volume = 100; // 0..100
+};
 
 struct NativeRuntime {
     HmsthBus bus;
@@ -23,9 +50,28 @@ struct NativeRuntime {
     IopRpcBridge iop;
     VifDecoder vif;
     Vu1Runner vu1;
-    bool gl_ready = false;
-    bool elf_loaded = false;
+    OverlayRegistry overlays;
+    RuntimeSettings settings;
+
+    std::mutex gs_mtx;
+    std::mutex spu2_mtx;
+    std::mutex status_mtx;
+
+    std::atomic<bool> gl_ready{false};
+    std::atomic<bool> elf_loaded{false};
+    std::atomic<bool> ee_running{false};
+    std::atomic<uint32_t> frame_count{0};
+    std::atomic<uint64_t> vblank_count{0};
     uint32_t entry_pc = 0;
+    uint32_t bss_end = 0;
+    uint32_t segments = 0;
+
+    int disc_fd = -1;
+    int mc_fd[2] = {-1, -1};
+
+    std::string boot_status = "Menunggu ELF SLUS_202.51";
+    std::thread ee_thread;
+    std::chrono::steady_clock::time_point last_vblank = std::chrono::steady_clock::now();
 
     static void mpg_cb(void* ctx, uint32_t word_idx, uint32_t w) {
         static_cast<Vu1Runner*>(ctx)->write_micro_word(word_idx, w);
@@ -36,28 +82,193 @@ struct NativeRuntime {
         v->run(start, vu1_data, gif, gs);
     }
 
+    static bool read_sector_fd_cb(void* ctx, uint32_t lba, uint8_t* dst2048) {
+        auto* rt = static_cast<NativeRuntime*>(ctx);
+        if (rt->disc_fd < 0 || !dst2048) return false;
+        const off_t off = static_cast<off_t>(lba) * kMode2SectorSize + kMode2Form1DataOffset;
+        size_t got = 0;
+        while (got < kMode2Form1DataSize) {
+            ssize_t n = ::pread(rt->disc_fd, dst2048 + got, kMode2Form1DataSize - got, off + static_cast<off_t>(got));
+            if (n <= 0) return false;
+            got += size_t(n);
+        }
+        return true;
+    }
+
+    static bool mc_read_fd_cb(void* ctx, int slot, uint64_t offset, uint8_t* dst, size_t len) {
+        auto* rt = static_cast<NativeRuntime*>(ctx);
+        if (slot < 0 || slot > 1 || rt->mc_fd[slot] < 0 || !dst) return false;
+        size_t got = 0;
+        while (got < len) {
+            ssize_t n = ::pread(rt->mc_fd[slot], dst + got, len - got, static_cast<off_t>(offset + got));
+            if (n <= 0) return false;
+            got += size_t(n);
+        }
+        return true;
+    }
+
+    static bool mc_write_fd_cb(void* ctx, int slot, uint64_t offset, const uint8_t* src, size_t len) {
+        auto* rt = static_cast<NativeRuntime*>(ctx);
+        if (slot < 0 || slot > 1 || rt->mc_fd[slot] < 0 || !src) return false;
+        size_t put = 0;
+        while (put < len) {
+            ssize_t n = ::pwrite(rt->mc_fd[slot], src + put, len - put, static_cast<off_t>(offset + put));
+            if (n <= 0) return false;
+            put += size_t(n);
+        }
+        return true;
+    }
+
     NativeRuntime() {
         vif.vu1_ctx = &vu1;
         vif.on_mpg_word = &NativeRuntime::mpg_cb;
         vif.on_mscal = &NativeRuntime::mscal_cb;
+
+        iop.io_ctx = this;
+        iop.read_sector_cb = &NativeRuntime::read_sector_fd_cb;
+        iop.mc_read_cb = &NativeRuntime::mc_read_fd_cb;
+        iop.mc_write_cb = &NativeRuntime::mc_write_fd_cb;
+    }
+
+    ~NativeRuntime() {
+        stop_boot();
+        if (disc_fd >= 0) { ::close(disc_fd); disc_fd = -1; }
+        for (int i = 0; i < 2; ++i) {
+            if (mc_fd[i] >= 0) { ::close(mc_fd[i]); mc_fd[i] = -1; }
+        }
+    }
+
+    void set_status(const std::string& s) {
+        std::lock_guard<std::mutex> lk(status_mtx);
+        boot_status = s;
+    }
+
+    std::string get_status() {
+        std::lock_guard<std::mutex> lk(status_mtx);
+        char tail[160];
+        std::snprintf(tail, sizeof(tail),
+                      " | gl=%d f=%u vb=%llu cd=%llu ov=%zu pc=0x%08x",
+                      gl_ready.load() ? 1 : 0,
+                      frame_count.load(),
+                      static_cast<unsigned long long>(vblank_count.load()),
+                      static_cast<unsigned long long>(iop.cd_sectors_read),
+                      overlays.files.size(),
+                      bus.cpu.pc);
+        return boot_status + tail;
+    }
+
+    bool set_disc_fd(int fd) {
+        if (fd < 0) return false;
+        int dup_fd = ::dup(fd);
+        if (dup_fd < 0) return false;
+        if (disc_fd >= 0) ::close(disc_fd);
+        disc_fd = dup_fd;
+        return true;
+    }
+
+    bool set_mc_fd(int slot, int fd) {
+        if (slot < 0 || slot > 1 || fd < 0) return false;
+        int dup_fd = ::dup(fd);
+        if (dup_fd < 0) return false;
+        if (mc_fd[slot] >= 0) ::close(mc_fd[slot]);
+        mc_fd[slot] = dup_fd;
+        iop.mc_ready = true;
+        return true;
+    }
+
+    void register_overlay_hda(const std::string& name, const uint8_t* data, size_t size) {
+        overlays.register_file(name, data, size);
+    }
+
+    void apply_settings(float internal_scale, uint32_t target_fps, uint32_t frame_skip,
+                        uint32_t turbo_percent, bool bilinear, bool widescreen,
+                        bool patch_id_msg, bool audio_muted, int32_t audio_volume) {
+        settings.internal_scale = std::clamp(internal_scale, 0.5f, 2.0f);
+        settings.target_fps = std::clamp(target_fps, 20u, 120u);
+        settings.frame_skip = std::min(frame_skip, 4u);
+        settings.turbo_percent = std::clamp(turbo_percent, 50u, 300u);
+        settings.bilinear = bilinear;
+        settings.widescreen = widescreen;
+        settings.patch_id_msg = patch_id_msg;
+        settings.audio_muted = audio_muted;
+        settings.audio_volume = std::clamp(audio_volume, 0, 100);
+        renderer.gs_w = widescreen ? 800u : 640u;
     }
 
     bool load_elf_bytes(const uint8_t* data, size_t size) {
+        stop_boot();
         std::vector<uint8_t> buf(data, data + size);
         auto res = load_ps2_elf(bus.cpu, buf);
         elf_loaded = res.ok;
         entry_pc = res.entry;
+        bss_end = res.bss_end;
+        segments = res.segments_loaded;
+        if (res.ok) {
+            bus.cpu.gpr[29] = 0x01FFFF00LL;
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "ELF OK entry=0x%08x seg=%u bss=0x%08x",
+                          entry_pc, segments, bss_end);
+            set_status(msg);
+            HMSTH_LOG("%s\n", msg);
+        } else {
+            set_status("ELF gagal: " + res.error);
+            HMSTH_LOG("ELF gagal: %s\n", res.error.c_str());
+        }
         return res.ok;
+    }
+
+    bool start_boot() {
+        if (!elf_loaded.load() || entry_pc == 0) {
+            set_status("Belum bisa boot: ELF belum dimuat");
+            return false;
+        }
+        if (ee_running.exchange(true)) return true;
+        set_status("EE thread berjalan...");
+        ee_thread = std::thread([this]() {
+            try {
+                dispatch_func(bus.cpu, hle, entry_pc);
+                if (ee_running.load()) {
+                    set_status("EE return dari entry (menunggu VBlank)");
+                }
+            } catch (const std::exception& e) {
+                set_status(std::string("EE exception: ") + e.what());
+            } catch (...) {
+                set_status("EE unknown exception");
+            }
+            ee_running.store(false);
+        });
+        return true;
+    }
+
+    void stop_boot() {
+        ee_running.store(false);
+        if (ee_thread.joinable()) ee_thread.join();
     }
 
     void on_surface_created() {
         gl_ready = renderer.init_gl();
     }
     void on_surface_changed(uint32_t w, uint32_t h) {
-        renderer.viewport_w = w;
-        renderer.viewport_h = h;
+        renderer.viewport_w = uint32_t(float(w) * settings.internal_scale);
+        renderer.viewport_h = uint32_t(float(h) * settings.internal_scale);
     }
     void on_draw_frame() {
+        // 59.94 Hz VBlank tick pacing
+        auto now = std::chrono::steady_clock::now();
+        auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - last_vblank).count();
+        const int64_t period_us = int64_t(1000000.0 * 100.0 / (double(settings.target_fps) * double(settings.turbo_percent)));
+        if (elapsed_us >= period_us) {
+            vblank_count.fetch_add(1);
+            last_vblank = now;
+        }
+
+        const uint32_t fc = frame_count.fetch_add(1);
+        if (settings.frame_skip > 0 && (fc % (settings.frame_skip + 1)) != 0) {
+            return;
+        }
+
+        // Thread-safe GS snapshot render so EE thread never races with GL thread
+        std::lock_guard<std::mutex> lk(gs_mtx);
         renderer.render_frame(bus.gs);
         bus.gs.reset_frame();
     }
@@ -66,8 +277,29 @@ struct NativeRuntime {
         iop.pad.lx = lx; iop.pad.ly = ly;
         iop.pad.rx = rx; iop.pad.ry = ry;
     }
+    void upload_spu2_ram(uint32_t addr, const uint8_t* data, size_t size) {
+        std::lock_guard<std::mutex> lk(spu2_mtx);
+        if (!data || addr >= spu2.ram.size()) return;
+        size_t copy_len = std::min(size, spu2.ram.size() - addr);
+        std::memcpy(spu2.ram.data() + addr, data, copy_len);
+    }
     void pull_audio_pcm(int16_t* out_stereo, uint32_t frames) {
-        spu2.mix_stereo(out_stereo, frames);
+        if (!out_stereo || frames == 0) return;
+        if (settings.audio_muted || settings.audio_volume <= 0) {
+            std::memset(out_stereo, 0, size_t(frames) * 2u * sizeof(int16_t));
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(spu2_mtx);
+            spu2.mix_stereo(out_stereo, frames);
+        }
+        if (settings.audio_volume < 100) {
+            const int32_t g = settings.audio_volume;
+            const size_t n = size_t(frames) * 2u;
+            for (size_t i = 0; i < n; ++i) {
+                out_stereo[i] = int16_t((int32_t(out_stereo[i]) * g) / 100);
+            }
+        }
     }
 };
 
@@ -82,22 +314,18 @@ JNIEXPORT void JNICALL
 Java_id_hmsth_recomp_NativeBridge_onSurfaceCreated(JNIEnv*, jclass) {
     hmsth::g_rt.on_surface_created();
 }
-
 JNIEXPORT void JNICALL
 Java_id_hmsth_recomp_NativeBridge_onSurfaceChanged(JNIEnv*, jclass, jint w, jint h) {
     hmsth::g_rt.on_surface_changed(uint32_t(w), uint32_t(h));
 }
-
 JNIEXPORT void JNICALL
 Java_id_hmsth_recomp_NativeBridge_onDrawFrame(JNIEnv*, jclass) {
     hmsth::g_rt.on_draw_frame();
 }
-
 JNIEXPORT void JNICALL
 Java_id_hmsth_recomp_NativeBridge_updatePad(JNIEnv*, jclass, jint buttons, jint lx, jint ly, jint rx, jint ry) {
     hmsth::g_rt.on_pad_state(uint16_t(buttons), uint8_t(lx), uint8_t(ly), uint8_t(rx), uint8_t(ry));
 }
-
 JNIEXPORT jboolean JNICALL
 Java_id_hmsth_recomp_NativeBridge_loadElf(JNIEnv* env, jclass, jbyteArray bytes) {
     if (!bytes) return JNI_FALSE;
@@ -107,7 +335,47 @@ Java_id_hmsth_recomp_NativeBridge_loadElf(JNIEnv* env, jclass, jbyteArray bytes)
     env->ReleaseByteArrayElements(bytes, ptr, JNI_ABORT);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
-
+JNIEXPORT jboolean JNICALL
+Java_id_hmsth_recomp_NativeBridge_setDiscFd(JNIEnv*, jclass, jint fd) {
+    return hmsth::g_rt.set_disc_fd(int(fd)) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jboolean JNICALL
+Java_id_hmsth_recomp_NativeBridge_setMcFd(JNIEnv*, jclass, jint slot, jint fd) {
+    return hmsth::g_rt.set_mc_fd(int(slot), int(fd)) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT void JNICALL
+Java_id_hmsth_recomp_NativeBridge_registerOverlayHda(JNIEnv* env, jclass, jstring name, jbyteArray bytes) {
+    if (!name || !bytes) return;
+    const char* cname = env->GetStringUTFChars(name, nullptr);
+    jsize n = env->GetArrayLength(bytes);
+    jbyte* ptr = env->GetByteArrayElements(bytes, nullptr);
+    hmsth::g_rt.register_overlay_hda(cname ? cname : "", reinterpret_cast<const uint8_t*>(ptr), size_t(n));
+    env->ReleaseByteArrayElements(bytes, ptr, JNI_ABORT);
+    if (cname) env->ReleaseStringUTFChars(name, cname);
+}
+JNIEXPORT void JNICALL
+Java_id_hmsth_recomp_NativeBridge_applySettings(JNIEnv*, jclass,
+                                                jfloat internalScale, jint targetFps,
+                                                jint frameSkip, jint turboPercent,
+                                                jboolean bilinear, jboolean widescreen,
+                                                jboolean patchIdMsg, jboolean audioMuted,
+                                                jint audioVolume) {
+    hmsth::g_rt.apply_settings(float(internalScale), uint32_t(targetFps), uint32_t(frameSkip),
+                               uint32_t(turboPercent), bilinear == JNI_TRUE, widescreen == JNI_TRUE,
+                               patchIdMsg == JNI_TRUE, audioMuted == JNI_TRUE, int32_t(audioVolume));
+}
+JNIEXPORT jboolean JNICALL
+Java_id_hmsth_recomp_NativeBridge_startBoot(JNIEnv*, jclass) {
+    return hmsth::g_rt.start_boot() ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT void JNICALL
+Java_id_hmsth_recomp_NativeBridge_stopBoot(JNIEnv*, jclass) {
+    hmsth::g_rt.stop_boot();
+}
+JNIEXPORT jstring JNICALL
+Java_id_hmsth_recomp_NativeBridge_getBootStatus(JNIEnv* env, jclass) {
+    return env->NewStringUTF(hmsth::g_rt.get_status().c_str());
+}
 JNIEXPORT void JNICALL
 Java_id_hmsth_recomp_NativeBridge_pullAudioPcm(JNIEnv* env, jclass, jshortArray out, jint frames) {
     if (!out || frames <= 0) return;
