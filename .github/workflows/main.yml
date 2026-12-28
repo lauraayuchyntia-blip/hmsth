@@ -43,8 +43,16 @@ jobs:
             | python3 -c "import sys,json; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d['assets'] if a['name'].endswith('.zip')][0])")
           echo "Downloading: $URL"
           curl -sSL "$URL" -o /tmp/ghidra.zip
+          rm -rf /tmp/ghidra_dir
+          mkdir -p /tmp/ghidra_dir
           unzip -q /tmp/ghidra.zip -d /tmp/ghidra_dir
-          GHIDRA_HOME=$(find /tmp/ghidra_dir -maxdepth 1 -type d -name "ghidra_*" | head -n 1)
+          ANALYZE_BIN=$(find /tmp/ghidra_dir -type f -name "analyzeHeadless" | head -n 1)
+          if [ -z "$ANALYZE_BIN" ]; then
+            echo "::error::analyzeHeadless tidak ditemukan setelah ekstrak!"
+            ls -la /tmp/ghidra_dir
+            exit 1
+          fi
+          GHIDRA_HOME=$(dirname "$(dirname "$ANALYZE_BIN")")
           echo "GHIDRA_HOME=$GHIDRA_HOME" >> "$GITHUB_ENV"
           echo "Found Ghidra at $GHIDRA_HOME"
 
