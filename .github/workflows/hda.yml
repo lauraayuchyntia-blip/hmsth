@@ -1,0 +1,78 @@
+name: HMSTH HDA Tools (LZO1X)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Pilih aksi (list / decompress / repack)"
+        required: true
+        default: "list"
+        type: choice
+        options:
+          - list
+          - decompress
+          - repack
+      hda_file:
+        description: "Path file .HDA di repo (contoh: MSG_HS_MSG.HDA)"
+        required: true
+        default: "MSG_HS_MSG.HDA"
+      offset:
+        description: "Offset blok hex untuk decompress/repack (contoh: 0x70)"
+        required: false
+        default: "0x70"
+      raw_bin:
+        description: "Path file .bin untuk repack (contoh: hs_msg_70.bin)"
+        required: false
+        default: "hs_msg_70.bin"
+
+jobs:
+  run-hda-tool:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Check repo files
+        run: |
+          python3 -m py_compile lzo1x_codec.py hmsth_hda_repack.py
+          echo "Ghidra CSV rows: $(wc -l < slus_20251_ghidra_functions.csv)"
+          ls -lh SLUS_202.51 lzo1x_codec.py hmsth_hda_repack.py
+
+      - name: Run HDA tool
+        run: |
+          mkdir -p out_hda
+          MODE="${{ inputs.mode }}"
+          HDA="${{ inputs.hda_file }}"
+          OFF="${{ inputs.offset }}"
+          RAW="${{ inputs.raw_bin }}"
+
+          if [ ! -f "$HDA" ]; then
+            echo "Error: File $HDA belum di-upload ke repo."
+            exit 1
+          fi
+
+          if [ "$MODE" = "list" ]; then
+            python3 hmsth_hda_repack.py list "$HDA" | tee out_hda/block_list.txt
+          elif [ "$MODE" = "decompress" ]; then
+            BASE=$(basename "$HDA" .HDA)
+            python3 hmsth_hda_repack.py decompress "$HDA" "out_hda/${BASE}_${OFF}.bin" --offset "$OFF"
+          elif [ "$MODE" = "repack" ]; then
+            if [ ! -f "$RAW" ]; then
+              echo "Error: File $RAW belum di-upload ke repo."
+              exit 1
+            fi
+            BASE=$(basename "$HDA" .HDA)
+            python3 hmsth_hda_repack.py repack "$HDA" "$RAW" "out_hda/${BASE}_id.HDA" --offset "$OFF"
+            python3 hmsth_hda_repack.py list "out_hda/${BASE}_id.HDA" | tee out_hda/repack_check.txt
+          fi
+
+      - name: Upload result artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hmsth-hda-output-${{ inputs.mode }}
+          path: out_hda/
