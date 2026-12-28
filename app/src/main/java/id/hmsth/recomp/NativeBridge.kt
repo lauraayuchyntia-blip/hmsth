@@ -28,5 +28,6 @@ object NativeBridge {
     external fun startBoot(): Boolean
     external fun stopBoot()
     external fun getBootStatus(): String
+    external fun getBootLog(): String
     external fun pullAudioPcm(outStereo: ShortArray, frames: Int)
 }

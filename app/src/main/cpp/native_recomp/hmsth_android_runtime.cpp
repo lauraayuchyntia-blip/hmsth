@@ -70,6 +70,9 @@ struct NativeRuntime {
     int mc_fd[2] = {-1, -1};
 
     std::string boot_status = "Menunggu ELF SLUS_202.51";
+    std::vector<std::string> log_lines;
+    std::mutex log_mtx;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     std::thread ee_thread;
     std::chrono::steady_clock::time_point last_vblank = std::chrono::steady_clock::now();
 
@@ -138,9 +141,66 @@ struct NativeRuntime {
         }
     }
 
+    void append_log(const std::string& msg) {
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        char prefix[32];
+        std::snprintf(prefix, sizeof(prefix), "[%7lldms] ", static_cast<long long>(ms));
+        std::string line = std::string(prefix) + msg;
+        {
+            std::lock_guard<std::mutex> lk(log_mtx);
+            if (log_lines.size() >= 400) log_lines.erase(log_lines.begin());
+            log_lines.push_back(line);
+        }
+        HMSTH_LOG("%s\n", line.c_str());
+    }
+
+    std::string get_boot_log() {
+        std::string out;
+        char hdr[320];
+        std::snprintf(
+            hdr, sizeof(hdr),
+            "=== HMSTH NATIVE LOG ===\n"
+            "status=%s\n"
+            "gl=%d frame=%u vblank=%llu cd_sec=%llu mc_rw=%llu overlays=%zu\n"
+            "entry=0x%08x bss=0x%08x seg=%u running=%d\n"
+            "pc=0x%08x next_pc=0x%08x cycles=%llu syscalls=%llu last_sys=%u\n"
+            "sp=0x%08x gp=0x%08x v0=0x%08x v1=0x%08x ra=0x%08x\n"
+            "scale=%.2f fps=%u skip=%u turbo=%u%% wide=%d bilinear=%d mute=%d vol=%d\n"
+            "--- EVENTS ---\n",
+            boot_status.c_str(),
+            gl_ready.load() ? 1 : 0,
+            frame_count.load(),
+            static_cast<unsigned long long>(vblank_count.load()),
+            static_cast<unsigned long long>(iop.cd_sectors_read),
+            static_cast<unsigned long long>(iop.mc_bytes_rw),
+            overlays.files.size(),
+            entry_pc, bss_end, segments, ee_running.load() ? 1 : 0,
+            bus.cpu.pc, bus.cpu.next_pc,
+            static_cast<unsigned long long>(bus.cpu.cycles),
+            static_cast<unsigned long long>(hle.syscall_count),
+            hle.last_syscall,
+            uint32_t(bus.cpu.gpr[29]), uint32_t(bus.cpu.gpr[28]),
+            uint32_t(bus.cpu.gpr[2]), uint32_t(bus.cpu.gpr[3]), uint32_t(bus.cpu.gpr[31]),
+            settings.internal_scale, settings.target_fps, settings.frame_skip,
+            settings.turbo_percent, settings.widescreen ? 1 : 0,
+            settings.bilinear ? 1 : 0, settings.audio_muted ? 1 : 0, settings.audio_volume
+        );
+        out += hdr;
+        std::lock_guard<std::mutex> lk(log_mtx);
+        for (const auto& l : log_lines) {
+            out += l;
+            out += '\n';
+        }
+        return out;
+    }
+
     void set_status(const std::string& s) {
-        std::lock_guard<std::mutex> lk(status_mtx);
-        boot_status = s;
+        {
+            std::lock_guard<std::mutex> lk(status_mtx);
+            boot_status = s;
+        }
+        append_log(s);
     }
 
     std::string get_status() {
@@ -163,6 +223,7 @@ struct NativeRuntime {
         if (dup_fd < 0) return false;
         if (disc_fd >= 0) ::close(disc_fd);
         disc_fd = dup_fd;
+        append_log("set_disc_fd OK");
         return true;
     }
 
@@ -173,6 +234,7 @@ struct NativeRuntime {
         if (mc_fd[slot] >= 0) ::close(mc_fd[slot]);
         mc_fd[slot] = dup_fd;
         iop.mc_ready = true;
+        append_log("set_mc_fd OK slot=" + std::to_string(slot));
         return true;
     }
 
@@ -228,7 +290,11 @@ struct NativeRuntime {
             try {
                 dispatch_func(bus.cpu, hle, entry_pc);
                 if (ee_running.load()) {
-                    set_status("EE return dari entry (menunggu VBlank)");
+                    {
+                        char m[160];
+                        std::snprintf(m, sizeof(m), "EE return pc=0x%08x cycles=%llu sys=%llu last=%u", bus.cpu.pc, (unsigned long long)bus.cpu.cycles, (unsigned long long)hle.syscall_count, hle.last_syscall);
+                        set_status(m);
+                    }
                 }
             } catch (const std::exception& e) {
                 set_status(std::string("EE exception: ") + e.what());
@@ -247,6 +313,7 @@ struct NativeRuntime {
 
     void on_surface_created() {
         gl_ready = renderer.init_gl();
+        append_log(std::string("on_surface_created gl_ready=") + (gl_ready.load() ? "1" : "0"));
     }
     void on_surface_changed(uint32_t w, uint32_t h) {
         renderer.viewport_w = uint32_t(float(w) * settings.internal_scale);
@@ -375,6 +442,10 @@ Java_id_hmsth_recomp_NativeBridge_stopBoot(JNIEnv*, jclass) {
 JNIEXPORT jstring JNICALL
 Java_id_hmsth_recomp_NativeBridge_getBootStatus(JNIEnv* env, jclass) {
     return env->NewStringUTF(hmsth::g_rt.get_status().c_str());
+}
+JNIEXPORT jstring JNICALL
+Java_id_hmsth_recomp_NativeBridge_getBootLog(JNIEnv* env, jclass) {
+    return env->NewStringUTF(hmsth::g_rt.get_boot_log().c_str());
 }
 JNIEXPORT void JNICALL
 Java_id_hmsth_recomp_NativeBridge_pullAudioPcm(JNIEnv* env, jclass, jshortArray out, jint frames) {

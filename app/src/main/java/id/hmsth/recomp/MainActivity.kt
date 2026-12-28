@@ -3,6 +3,12 @@ package id.hmsth.recomp
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.AlertDialog
+import android.content.Intent
+import android.os.Build
+import android.widget.Toast
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -54,6 +60,8 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
     private var nativeEngineReady = false
     private val audioRunning = AtomicBoolean(false)
     private var audioThread: Thread? = null
+    private val sessionLog = StringBuilder()
+    private val REQ_SAVE_LOG = 9051
 
     private external fun nativeGetEngineInfo(): String
     private external fun nativeInspectSector(fd: Int, lba: Int): String
@@ -99,6 +107,8 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         }
 
         nativeEngineReady = NativeBridge.isAvailable
+        logEvent("Device: ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE} ABIs=${Build.SUPPORTED_ABIS.joinToString()}")
+        logEvent("nativeEngineReady=$nativeEngineReady disc=${config.getString("disc_path", "")}")
         diagNativeReady = runCatching {
             System.loadLibrary("ps2recomp_hmsth")
             true
@@ -323,6 +333,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
 
     private fun showQuickMenu() {
         val items = arrayOf(
+            "Simpan Log (.txt)",
             "Toggle Tombol L1/R1/L2/R2",
             "Mode Geser Posisi Tombol (${if (padView?.editMode == true) "Aktif" else "Mati"})",
             "Tukar Sisi Kontrol (Mirror)",
@@ -333,11 +344,12 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             .setTitle("Menu Cepat HMSTH")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> padView?.let { it.hideShoulders = !it.hideShoulders; it.invalidate() }
-                    1 -> padView?.let { it.editMode = !it.editMode }
-                    2 -> padView?.let { it.mirrorLayout = !it.mirrorLayout; it.invalidate() }
-                    3 -> statusPill?.let { it.visibility = if (it.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
-                    4 -> finish()
+                    0 -> launchSaveLog()
+                    1 -> padView?.let { it.hideShoulders = !it.hideShoulders; it.invalidate() }
+                    2 -> padView?.let { it.editMode = !it.editMode }
+                    3 -> padView?.let { it.mirrorLayout = !it.mirrorLayout; it.invalidate() }
+                    4 -> statusPill?.let { it.visibility = if (it.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+                    5 -> finish()
                 }
             }
             .setNegativeButton("Tutup", null)
@@ -454,6 +466,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         }
         Thread {
             runCatching {
+                logEvent("Extracting SLUS_202.51 from URI=$uriStr")
                 handler.post { statusPill?.text = "Membaca SLUS_202.51 dari disc .bin..." }
                 contentResolver.openFileDescriptor(Uri.parse(uriStr), "r")?.use { pfd ->
                     NativeBridge.setDiscFd(pfd.fd)
@@ -463,14 +476,18 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                             handler.post { statusPill?.text = "SLUS_202.51 tidak ditemukan di root ISO9660" }
                             return@use
                         }
+                    logEvent("Extracted SLUS_202.51 bytes=${elf.size}")
                     val ok = NativeBridge.loadElf(elf)
+                    logEvent("loadElf=$ok")
                     if (ok) {
-                        NativeBridge.startBoot()
+                        val started = NativeBridge.startBoot()
+                        logEvent("startBoot=$started")
                     }
                     val st = NativeBridge.getBootStatus()
                     handler.post { statusPill?.text = st }
                 } ?: handler.post { statusPill?.text = "File descriptor .bin gagal dibuka" }
             }.onFailure { err ->
+                logEvent("BOOT ERROR: ${err.javaClass.simpleName}: ${err.message}")
                 handler.post { statusPill?.text = "Boot error: ${err.message}" }
             }
         }.apply {
@@ -539,6 +556,54 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private fun logEvent(msg: String) {
+        val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+        synchronized(sessionLog) {
+            if (sessionLog.length > 32000) sessionLog.delete(0, 8000)
+            sessionLog.append("[$ts] ").append(msg).append('\n')
+        }
+    }
+
+    private fun buildFullLogText(): String {
+        val sb = StringBuilder()
+        sb.append("=== HMSTH ANDROID SESSION LOG ===\n")
+        synchronized(sessionLog) { sb.append(sessionLog) }
+        sb.append('\n')
+        if (nativeEngineReady) {
+            sb.append(runCatching { NativeBridge.getBootLog() }.getOrElse { "getBootLog error: ${it.message}" })
+        } else {
+            sb.append("libhmsth_native.so tidak aktif\n")
+        }
+        return sb.toString()
+    }
+
+    private fun launchSaveLog() {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TITLE, "hmsth_boot_log_$stamp.txt")
+        }
+        runCatching { startActivityForResult(intent, REQ_SAVE_LOG) }
+            .onFailure { Toast.makeText(this, "Gagal membuka penyimpanan: ${it.message}", Toast.LENGTH_LONG).show() }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SAVE_LOG && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            runCatching {
+                contentResolver.openOutputStream(uri)?.use { os ->
+                    os.write(buildFullLogText().toByteArray(Charsets.UTF_8))
+                }
+                Toast.makeText(this, "Log berhasil disimpan!", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(this, "Gagal simpan log: ${it.message}", Toast.LENGTH_LONG).show()
             }
         }
     }

@@ -17,7 +17,7 @@ target_include_directories(hmsth_native PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/gen
 )
 
-target_compile_options(hmsth_native PRIVATE -O1 -Wall -Wextra)
+target_compile_options(hmsth_native PRIVATE -O2 -Wall -Wextra)
 
 if(ANDROID)
     target_link_libraries(hmsth_native PRIVATE
