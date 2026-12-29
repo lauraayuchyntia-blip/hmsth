@@ -6,6 +6,8 @@
 
 namespace hmsth {
 
+struct IopRpcBridge;
+
 struct HleSema {
     bool used = false;
     int32_t count = 0;
@@ -20,6 +22,7 @@ struct HleThread {
 };
 
 struct BiosHleState {
+    IopRpcBridge* iop = nullptr;
     uint64_t syscall_count = 0;
     uint32_t last_syscall = 0;
     uint32_t heap_base = 0x00860000u;
@@ -61,7 +64,6 @@ struct BiosHleState {
         return id;
     }
 };
-
 inline void dispatch_ee_syscall(EEState& cpu, BiosHleState& hle) {
     int32_t raw = int32_t(cpu.gpr[3]); // $v1 holds syscall number
     uint32_t num = uint32_t(raw < 0 ? -raw : raw);
