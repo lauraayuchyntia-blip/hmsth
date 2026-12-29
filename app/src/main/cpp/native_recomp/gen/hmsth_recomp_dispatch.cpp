@@ -1,7 +1,137 @@
+#include "hmsth_iop_rpc.hpp"
 #include "hmsth_recomp_funcs.hpp"
 
 namespace hmsth {
 void dispatch_func(EEState& cpu, BiosHleState& hle, uint32_t addr) {
+    // Fast-path: handle ALL PS2 libkernel 16-byte syscall stubs merged by Ghidra
+    // (addiu $v1, $0, imm; syscall; jr $ra) — e.g. SifSetReg/SifGetReg @0x001024e0/0x001024f0
+    if (addr >= 0x00102000u && addr < 0x00102800u) {
+        uint32_t w0 = cpu.read_u32(addr);
+        uint32_t w1 = cpu.read_u32(addr + 4u);
+        if ((w0 & 0xFFFF0000u) == 0x24030000u && w1 == 0x0000000Cu) {
+            cpu.set_reg(3, int16_t(w0 & 0xFFFFu));
+            dispatch_ee_syscall(cpu, hle);
+            return;
+        }
+    }
+
+    // HLE sceSifGetSreg / sceSifSetSreg merged inside fn_00104260 region
+    if (addr == 0x00104260u) {
+        // Return non-zero IOP ready flag for sreg[0] (SIF_CMD init done)
+        uint32_t sreg_idx = uint32_t(cpu.gpr[4]) & 31u;
+        uint32_t val = cpu.read_u32(0x00268B00u + sreg_idx * 4u);
+        if (sreg_idx == 0 && val == 0) { val = 1u; cpu.write_u32(0x00268B00u, 1u); }
+        cpu.set_reg(2, int32_t(val));
+        return;
+    }
+    if (addr == 0x00104278u) {
+        uint32_t sreg_idx = uint32_t(cpu.gpr[4]) & 31u;
+        cpu.write_u32(0x00268B00u + sreg_idx * 4u, uint32_t(cpu.gpr[5]));
+        cpu.set_reg(2, int32_t(uint32_t(cpu.gpr[5])));
+        return;
+    }
+    // HLE sceSifBindRpc(cd=$a0, sid=$a1, mode=$a2)
+    if (addr == 0x00104fe8u) {
+        uint32_t cd = uint32_t(cpu.gpr[4]);
+        uint32_t sid = uint32_t(cpu.gpr[5]);
+        uint32_t mode = uint32_t(cpu.gpr[6]);
+        // Store a non-zero synthetic server handle at cd+36 (0x24) and command/sid tag at cd+0
+        if (cd >= 0x00100000u && cd < 0x01FFFF00u) {
+            cpu.write_u32(cd + 36u, 0x00000001u | (sid & 0xFFFF0000u));
+            cpu.write_u32(cd + 0u, sid);
+            cpu.write_u32(cd + 4u, mode);
+        }
+        if (hle.iop) hle.iop->bind_rpc(sid);
+        cpu.set_reg(2, 0);
+        return;
+    }
+    // HLE sceSifCallRpc(cd=$a0, rpc_num=$a1, mode=$a2, send=$a3, ssize=$t0, recv=$t1, rsize=$t2, end_func=$t3, end_para=$t4)
+    if (addr == 0x001051b8u) {
+        uint32_t cd = uint32_t(cpu.gpr[4]);
+        uint32_t rpc_num = uint32_t(cpu.gpr[5]);
+        uint32_t recv_buf = uint32_t(cpu.gpr[9]);
+        uint32_t rsize = uint32_t(cpu.gpr[10]);
+        uint32_t sid = (cd >= 0x00100000u && cd < 0x01FFFF00u) ? cpu.read_u32(cd + 0u) : 0u;
+        uint32_t send_buf = uint32_t(cpu.gpr[7]);
+        uint32_t ssize = uint32_t(cpu.gpr[8]);
+        if (hle.iop) {
+            const uint8_t* sp = (send_buf >= 0x00100000u && send_buf + ssize <= kGuestRamSize)
+                ? (cpu.ram.data() + cpu.phys(send_buf)) : nullptr;
+            uint8_t* rp = (recv_buf >= 0x00100000u && recv_buf + rsize <= kGuestRamSize && rsize > 0 && rsize <= 0x10000u)
+                ? (cpu.ram.data() + cpu.phys(recv_buf)) : nullptr;
+            int32_t r = hle.iop->call_rpc_full(
+                sid, rpc_num, sp, sp ? ssize : 0u, rp, rp ? rsize : 0u,
+                cpu.ram.data(), kGuestRamMask);
+            cpu.set_reg(2, r);
+            return;
+        }
+        if (recv_buf >= 0x00100000u && recv_buf < 0x01FFFF00u && rsize > 0 && rsize <= 0x10000u) {
+            for (uint32_t i = 0; i < rsize; i += 4u) {
+                cpu.write_u32(recv_buf + i, 0u);
+            }
+        }
+        if (sid == 0x80000006u) {
+            static uint32_t next_mod_id = 1u;
+            if (rpc_num == 255u && recv_buf >= 0x00100000u && recv_buf < 0x01FFFF00u && rsize >= 4u) {
+                cpu.write_u32(recv_buf, 0x30303232u);
+            } else if (rpc_num == 0u && recv_buf >= 0x00100000u && recv_buf < 0x01FFFF00u && rsize >= 8u) {
+                uint32_t mid = next_mod_id++;
+                cpu.write_u32(recv_buf + 0u, mid);
+                cpu.write_u32(recv_buf + 4u, 0u);
+            }
+        }
+        cpu.set_reg(2, 0);
+        return;
+    }
+    // HLE strncmp(s1=$a0, s2=$a1, n=$a2) merged inside chunk_00 @0x00116728
+    if (addr == 0x00116728u) {
+        uint32_t s1 = uint32_t(cpu.gpr[4]);
+        uint32_t s2 = uint32_t(cpu.gpr[5]);
+        uint32_t n = uint32_t(cpu.gpr[6]);
+        int32_t res = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            uint8_t c1 = cpu.read_u8(s1 + i);
+            uint8_t c2 = cpu.read_u8(s2 + i);
+            if (c1 != c2) { res = int32_t(c1) - int32_t(c2); break; }
+            if (c1 == 0) break;
+        }
+        cpu.set_reg(2, res);
+        return;
+    }
+    // HLE sceCdRead(lba=$a0, sectors=$a1, buf=$a2, mode=$a3) -> 1 (OK)
+    if (addr == 0x0010c0a8u) {
+        uint32_t lba = uint32_t(cpu.gpr[4]);
+        uint32_t sectors = uint32_t(cpu.gpr[5]);
+        uint32_t dst_addr = uint32_t(cpu.gpr[6]);
+        if (sectors > 0 && sectors <= 512u && dst_addr >= 0x00100000u) {
+            uint32_t phys = cpu.phys(dst_addr);
+            size_t nbytes = size_t(sectors) * kMode2Form1DataSize;
+            if (phys + nbytes <= kGuestRamSize) {
+                if (hle.iop && (hle.iop->read_sector_cb || hle.iop->bin_data)) {
+                    hle.iop->read_cd_sectors(lba, sectors, cpu.ram.data() + phys);
+                } else {
+                    std::memset(cpu.ram.data() + phys, 0, nbytes);
+                }
+            }
+        }
+        cpu.set_reg(2, 1);
+        return;
+    }
+    // HLE sceCdSync -> 0 (completed)
+    if (addr == 0x0010c920u) {
+        cpu.set_reg(2, 0);
+        return;
+    }
+    // HLE sceCdGetError -> 0 (SCECdErNO)
+    if (addr == 0x0010d280u) {
+        cpu.set_reg(2, 0);
+        return;
+    }
+    // HLE sceCdDiskReady -> 2 (SCECdComplete)
+    if (addr == 0x0010ce80u) {
+        cpu.set_reg(2, 2);
+        return;
+    }
     switch (addr) {
         case 0x00100008u: fn_00100008(cpu, hle); return;
         case 0x00100100u: fn_00100100(cpu, hle); return;

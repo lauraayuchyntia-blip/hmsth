@@ -79,6 +79,14 @@ struct NativeRuntime {
     static void mpg_cb(void* ctx, uint32_t word_idx, uint32_t w) {
         static_cast<Vu1Runner*>(ctx)->write_micro_word(word_idx, w);
     }
+    static void vif1_qword_cb(void* ctx, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+                              const uint8_t* /*vu1_data*/, GifDecoder& gif, GsState& gs) {
+        auto* v = static_cast<VifDecoder*>(ctx);
+        v->feed_word(w0, gif, gs);
+        v->feed_word(w1, gif, gs);
+        v->feed_word(w2, gif, gs);
+        v->feed_word(w3, gif, gs);
+    }
     static void mscal_cb(void* ctx, uint32_t tpc, const uint8_t* vu1_data, GifDecoder& gif, GsState& gs) {
         auto* v = static_cast<Vu1Runner*>(ctx);
         uint32_t start = (tpc == 0xFFFFFFFFu) ? v->tpc : tpc;
@@ -131,6 +139,10 @@ struct NativeRuntime {
         iop.read_sector_cb = &NativeRuntime::read_sector_fd_cb;
         iop.mc_read_cb = &NativeRuntime::mc_read_fd_cb;
         iop.mc_write_cb = &NativeRuntime::mc_write_fd_cb;
+        hle.iop = &iop;
+        bus.dmac.vif_ctx = &vif;
+        bus.dmac.vu1_data_ptr = vif.vu1_mem.data();
+        bus.dmac.on_vif1_qword = &NativeRuntime::vif1_qword_cb;
     }
 
     ~NativeRuntime() {
@@ -255,6 +267,7 @@ struct NativeRuntime {
         settings.audio_muted = audio_muted;
         settings.audio_volume = std::clamp(audio_volume, 0, 100);
         renderer.gs_w = widescreen ? 800u : 640u;
+        renderer.bilinear = bilinear;
     }
 
     bool load_elf_bytes(const uint8_t* data, size_t size) {

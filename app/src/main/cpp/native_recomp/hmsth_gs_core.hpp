@@ -47,6 +47,7 @@ struct GsState {
     uint64_t dispfb1 = 0, display1 = 0;
     uint64_t dispfb2 = 0, display2 = 0;
     uint64_t bgcolor = 0;
+    uint64_t vram_gen = 1;
     uint64_t csr = 0;
 
     // Key internal GS registers
@@ -113,6 +114,7 @@ struct GsState {
     inline void write_pixel_psmct32(uint32_t x, uint32_t y, uint32_t rgba) {
         const uint32_t byte_addr = (trx_dbp + (y * trx_dbw + x) * 4u) & (kGsVramSize - 4u);
         std::memcpy(&vram[byte_addr], &rgba, 4);
+        vram_gen++;
     }
 
     inline void write_hwreg_u64(uint64_t val) {
@@ -140,6 +142,7 @@ struct GsState {
             // Raw linear fallback for PSMT8/PSMT4/PSMCT16 until swizzle codec is added
             uint32_t byte_addr = (trx_dbp + trx_y * trx_dbw + trx_x) & (kGsVramSize - 8u);
             std::memcpy(&vram[byte_addr], &val, 8);
+            vram_gen++;
             trx_x += 8;
             if (trx_x >= end_x) {
                 trx_x = base_x;

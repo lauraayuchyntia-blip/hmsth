@@ -130,6 +130,11 @@ struct DmacState {
     uint32_t stat = 0;
     uint32_t pcr = 0;
     uint64_t gif_qwords = 0;
+    uint64_t vif1_qwords = 0;
+    void* vif_ctx = nullptr;
+    const uint8_t* vu1_data_ptr = nullptr;
+    void (*on_vif1_qword)(void* ctx, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+                          const uint8_t* vu1_data, GifDecoder& gif, GsState& gs) = nullptr;
 
     static constexpr uint32_t base_for_channel(int c) {
         constexpr uint32_t kBases[10] = {
@@ -209,6 +214,67 @@ struct DmacState {
         stat |= (1u << 2);    // Set GIF DMA complete flag
     }
 
+    inline void transfer_qwords_to_vif1(const EEState& cpu, uint32_t addr, uint32_t qwc, GifDecoder& gif, GsState& gs) {
+        if (!on_vif1_qword) return;
+        for (uint32_t i = 0; i < qwc; ++i) {
+            uint32_t a = cpu.phys((addr + i * 16u) & ~15u);
+            uint32_t w[4]{};
+            std::memcpy(w, &cpu.ram[a], 16);
+            on_vif1_qword(vif_ctx, w[0], w[1], w[2], w[3], vu1_data_ptr, gif, gs);
+            vif1_qwords++;
+        }
+    }
+
+    inline void run_vif1_channel(EEState& cpu, GifDecoder& gif, GsState& gs) {
+        auto& c = ch[1]; // Ch1 = VIF1
+        const uint32_t mode = (c.chcr >> 2) & 3u;
+        if (mode == 0) {
+            transfer_qwords_to_vif1(cpu, c.madr, c.qwc, gif, gs);
+            c.madr += c.qwc * 16u;
+            c.qwc = 0;
+        } else if (mode == 1) {
+            bool done = false;
+            int guard = 0;
+            while (!done && guard++ < 4096) {
+                uint32_t ta = cpu.phys(c.tadr & ~15u);
+                uint64_t tag = 0;
+                std::memcpy(&tag, &cpu.ram[ta], 8);
+                uint32_t qwc = uint32_t(tag & 0xFFFFu);
+                uint32_t id = uint32_t((tag >> 28) & 7u);
+                uint32_t addr_field = uint32_t((tag >> 32) & 0x7FFFFFFFu);
+                switch (id) {
+                    case 0: // REFE
+                        transfer_qwords_to_vif1(cpu, addr_field, qwc, gif, gs);
+                        done = true;
+                        break;
+                    case 1: // CNT
+                        transfer_qwords_to_vif1(cpu, c.tadr + 16u, qwc, gif, gs);
+                        c.tadr += 16u + qwc * 16u;
+                        break;
+                    case 2: // NEXT
+                        transfer_qwords_to_vif1(cpu, c.tadr + 16u, qwc, gif, gs);
+                        c.tadr = addr_field;
+                        break;
+                    case 3: // REF
+                    case 4: // REFS
+                        transfer_qwords_to_vif1(cpu, addr_field, qwc, gif, gs);
+                        c.tadr += 16u;
+                        break;
+                    case 7: // END
+                        transfer_qwords_to_vif1(cpu, c.tadr + 16u, qwc, gif, gs);
+                        done = true;
+                        break;
+                    default:
+                        done = true;
+                        break;
+                }
+            }
+            c.qwc = 0;
+        }
+        c.chcr &= ~(1u << 8);
+        stat |= (1u << 1);
+    }
+
     inline void write_u32(uint32_t addr, uint32_t val, EEState& cpu, GifDecoder& gif, GsState& gs) {
         if (addr == 0x1000E000u) { ctrl = val; return; }
         if (addr == 0x1000E010u) { stat &= ~val; return; }
@@ -220,8 +286,16 @@ struct DmacState {
         switch (off) {
             case 0x00:
                 c.chcr = val;
-                if (idx == 2 && ((val >> 8) & 1u)) {
-                    run_gif_channel(cpu, gif, gs);
+                if ((val >> 8) & 1u) {
+                    if (idx == 2) {
+                        run_gif_channel(cpu, gif, gs);
+                    } else if (idx == 1) {
+                        run_vif1_channel(cpu, gif, gs);
+                    } else {
+                        // Complete other DMA channels immediately so SyncPath/SIF/IPU don't hang
+                        c.chcr &= ~(1u << 8);
+                        stat |= (1u << idx);
+                    }
                 }
                 break;
             case 0x10: c.madr = val; break;

@@ -32,6 +32,7 @@ struct Gles3Renderer {
     uint32_t viewport_h = 720;
     uint32_t gs_w = 640;
     uint32_t gs_h = 448;
+    bool bilinear = true;
     uint64_t frames_rendered = 0;
     uint64_t tris_submitted = 0;
     uint64_t batches_submitted = 0;
@@ -44,6 +45,7 @@ struct Gles3Renderer {
     int32_t u_use_tex = -1;
     int32_t u_tex = -1;
     std::unordered_map<uint64_t, uint32_t> tex_cache;
+    std::unordered_map<uint64_t, uint64_t> tex_gen;
 
     static constexpr const char* kVertShader = R"GLSL(#version 300 es
 layout(location = 0) in vec3 aPos;
@@ -183,6 +185,7 @@ void main() {
             glDeleteTextures(1, &t);
         }
         tex_cache.clear();
+        tex_gen.clear();
         if (vbo) { GLuint b = vbo; glDeleteBuffers(1, &b); vbo = 0; }
         if (vao) { GLuint a = vao; glDeleteVertexArrays(1, &a); vao = 0; }
         if (program) { glDeleteProgram(program); program = 0; }
@@ -190,18 +193,33 @@ void main() {
 
     inline GLuint get_or_upload_tex(const GsState& gs, const GlDrawBatch& b) {
         const uint64_t key = make_tex_key(b.tex_tbp, b.tex_tbw, b.tex_psm);
+        const GLint filter = bilinear ? GL_LINEAR : GL_NEAREST;
         auto it = tex_cache.find(key);
-        if (it != tex_cache.end()) return it->second;
+        if (it != tex_cache.end()) {
+            GLuint tex = it->second;
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+            if (tex_gen[key] != gs.vram_gen) {
+                const uint32_t w = (b.tex_tbw > 0) ? (b.tex_tbw * 64u) : 64u;
+                const uint32_t h = w;
+                std::vector<uint8_t> rgba = decode_tex_by_psm(gs, b);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, GLsizei(w), GLsizei(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+                tex_gen[key] = gs.vram_gen;
+            }
+            return tex;
+        }
         const uint32_t w = (b.tex_tbw > 0) ? (b.tex_tbw * 64u) : 64u;
         const uint32_t h = w;
         std::vector<uint8_t> rgba = decode_tex_by_psm(gs, b);
         GLuint tex = 0;
         glGenTextures(1, &tex);
         glBindTexture(GL_TEXTURE_2D, tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, GLsizei(w), GLsizei(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
         tex_cache[key] = tex;
+        tex_gen[key] = gs.vram_gen;
         return tex;
     }
 #else
@@ -217,6 +235,19 @@ void main() {
         frames_rendered++;
 #if defined(__ANDROID__) || defined(HMSTH_HAVE_GLES3)
         glViewport(0, 0, GLsizei(viewport_w), GLsizei(viewport_h));
+        // Letterbox/pillarbox to preserve PS2 display aspect ratio inside widescreen phones
+        const float target_aspect = float(gs_w) / float(gs_h > 0 ? gs_h : 448u);
+        const float view_aspect = float(viewport_w) / float(viewport_h > 0 ? viewport_h : 1u);
+        GLint vp_x = 0, vp_y = 0;
+        GLsizei vp_w = GLsizei(viewport_w), vp_h = GLsizei(viewport_h);
+        if (view_aspect > target_aspect) {
+            vp_w = GLsizei(float(viewport_h) * target_aspect);
+            vp_x = (GLsizei(viewport_w) - vp_w) / 2;
+        } else {
+            vp_h = GLsizei(float(viewport_w) / target_aspect);
+            vp_y = (GLsizei(viewport_h) - vp_h) / 2;
+        }
+        glViewport(vp_x, vp_y, vp_w, vp_h);
         glClearColor(
             float(gs.bgcolor & 0xFFu) / 255.0f,
             float((gs.bgcolor >> 8) & 0xFFu) / 255.0f,
