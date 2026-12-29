@@ -8,6 +8,7 @@ namespace hmsth {
 
 struct IopRpcBridge;
 
+
 struct HleSema {
     bool used = false;
     int32_t count = 0;
@@ -22,7 +23,6 @@ struct HleThread {
 };
 
 struct BiosHleState {
-    IopRpcBridge* iop = nullptr;
     uint64_t syscall_count = 0;
     uint32_t last_syscall = 0;
     uint32_t heap_base = 0x00860000u;
@@ -33,11 +33,13 @@ struct BiosHleState {
     std::array<HleThread, 64> threads{};
     uint32_t cur_thread = 1;
     uint32_t crt_interlaced = 0;
+    IopRpcBridge* iop = nullptr;
     uint32_t crt_mode = 0;
     uint32_t crt_ffmd = 0;
 
     BiosHleState() {
         threads[1].used = true;
+        sif_regs[4] = 0x00060000u; // SIF_STAT_SIFINIT | SIF_STAT_BOOTEND (IOP booted & ready)
     }
 
     inline int32_t create_sema(int32_t init_count, int32_t max_count) {
@@ -64,6 +66,7 @@ struct BiosHleState {
         return id;
     }
 };
+
 inline void dispatch_ee_syscall(EEState& cpu, BiosHleState& hle) {
     int32_t raw = int32_t(cpu.gpr[3]); // $v1 holds syscall number
     uint32_t num = uint32_t(raw < 0 ? -raw : raw);
@@ -155,7 +158,9 @@ inline void dispatch_ee_syscall(EEState& cpu, BiosHleState& hle) {
         }
         case 122: { // SifGetReg(reg)
             uint32_t r = uint32_t(cpu.gpr[4]) & 31u;
-            cpu.set_reg(2, int32_t(hle.sif_regs[r]));
+            uint32_t v = hle.sif_regs[r];
+            if (r == 4u) v |= 0x00060000u; // SIF_STAT_SIFINIT | SIF_STAT_BOOTEND
+            cpu.set_reg(2, int32_t(v));
             break;
         }
         case 123: // SifStopDma
