@@ -157,7 +157,7 @@ struct NativeRuntime {
 
     std::string get_boot_log() {
         std::string out;
-        char hdr[320];
+        char hdr[1024];
         std::snprintf(
             hdr, sizeof(hdr),
             "=== HMSTH NATIVE LOG ===\n"
